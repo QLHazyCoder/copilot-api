@@ -149,7 +149,7 @@ const messages = {
       accountPoolScopeSelected: "Selected accounts",
       accountSelectionFailover: "Fail over on request errors",
       accountSelectionFailoverHint:
-        "A later runtime selector can try another account after request-level failures.",
+        "When the upstream returns 429, the limited account cools down and the request retries on another account in the pool.",
       accountSelectionLoadFailed: "Failed to load account selection settings.",
       accountSelectionMode: "Account usage mode",
       accountSelectionModeAccountPool: "Account pool",
@@ -406,7 +406,7 @@ const messages = {
       accountPoolScopeSelected: "指定账号",
       accountSelectionFailover: "请求错误时切换账号",
       accountSelectionFailoverHint:
-        "后续运行时选择器可在请求级失败后尝试其他账号。",
+        "上游返回 429 限流时，自动冷却该账号并改用池内其他账号重试。",
       accountSelectionLoadFailed: "加载账号选择设置失败。",
       accountSelectionMode: "账号使用模式",
       accountSelectionModeAccountPool: "账号池模式",

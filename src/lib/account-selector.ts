@@ -1,6 +1,8 @@
 import type { Account } from "./accounts"
 import type { ResolvedAccountSelectionConfig } from "./config"
 
+import { isAccountCooling } from "./account-cooldown"
+
 export interface AccountSelectionRequest {
   conversationId?: string
   method: string
@@ -58,6 +60,21 @@ export function createAccountSelectorState(): AccountSelectorState {
 const defaultAccountSelectorState = createAccountSelectorState()
 
 export function getEligibleAccounts(options: {
+  activeAccount: Account | null
+  accounts: ReadonlyArray<Account>
+  config: ResolvedAccountSelectionConfig
+}): Array<Account> {
+  const candidates = getCandidateAccounts(options)
+  const available = candidates.filter(
+    (account) => !isAccountCooling(account.id),
+  )
+
+  // Cooldowns are advisory: when every candidate is cooling down, keep them
+  // eligible so the request can surface the real upstream error.
+  return available.length > 0 ? available : candidates
+}
+
+function getCandidateAccounts(options: {
   activeAccount: Account | null
   accounts: ReadonlyArray<Account>
   config: ResolvedAccountSelectionConfig

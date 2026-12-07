@@ -6,16 +6,30 @@ import type { RuntimeAccountContext } from "~/lib/runtime-types"
 import type { SubagentMarker } from "~/routes/messages/subagent-marker"
 
 import {
+  markAccountCooldown,
+  resolveCooldownTtlMs,
+} from "~/lib/account-cooldown"
+import {
+  AccountSelectionError,
+  selectAccountForRequest,
+} from "~/lib/account-selector"
+import { getAccounts } from "~/lib/accounts"
+import {
   copilotBaseUrl,
   copilotHeaders,
   prepareSubagentHeaders,
 } from "~/lib/api-config"
-import { getConfig, getUsageLogCountMode } from "~/lib/config"
+import {
+  getAccountSelectionConfig,
+  getConfig,
+  getUsageLogCountMode,
+} from "~/lib/config"
 import { ContextOverflowError, isContextOverflow } from "~/lib/copilot-error"
 import { copilotTokenManager } from "~/lib/copilot-token-manager"
 import { HTTPError } from "~/lib/error"
 import { createHandlerLogger } from "~/lib/logger"
 import { runtimeContext } from "~/lib/runtime-context"
+import { runtimeManager } from "~/lib/runtime-manager"
 import { state } from "~/lib/state"
 import {
   appendUsageRequestLog,
@@ -272,9 +286,9 @@ function logConversationUsageDecision({
 function persistUsageLogForPostRequest(
   options: CopilotRequestOptions,
   response: Response,
+  runtime: RuntimeAccountContext | null,
 ): void {
   try {
-    const runtime = resolveRequestRuntime()
     const model = getRequestModel(options.body)
     const usage = getRequestUsageDelta(model)
     const countMode = getUsageLogCountMode()
@@ -320,6 +334,51 @@ function logSkippedUsageLog(options: CopilotRequestOptions): void {
   })
 }
 
+function isAccountPoolFailoverEnabled(): boolean {
+  const selection = getAccountSelectionConfig()
+  return selection.mode === "account_pool" && selection.failoverOnRequestError
+}
+
+/**
+ * Prepare a runtime context for the next failover candidate.
+ * Returns null when no alternative account is available.
+ */
+async function prepareFailoverRuntime(
+  excludedAccountIds: ReadonlySet<string>,
+): Promise<RuntimeAccountContext | null> {
+  try {
+    const selection = getAccountSelectionConfig()
+    const accountsData = await getAccounts()
+    const activeAccount =
+      accountsData.accounts.find(
+        (account) => account.id === accountsData.activeAccountId,
+      )
+      ?? accountsData.accounts.at(0)
+      ?? null
+    const candidates = accountsData.accounts.filter(
+      (account) => !excludedAccountIds.has(account.id),
+    )
+
+    const result = selectAccountForRequest({
+      activeAccount,
+      accounts: candidates,
+      config: selection,
+      request: {
+        method: "POST",
+        path: "failover",
+      },
+    })
+
+    return await runtimeManager.getOrPrepareAccountContext(result.account)
+  } catch (error) {
+    if (error instanceof AccountSelectionError) {
+      return null
+    }
+    consola.warn("Failed to prepare failover account runtime:", error)
+    return null
+  }
+}
+
 /**
  * Low-level Copilot API request function.
  *
@@ -328,40 +387,76 @@ function logSkippedUsageLog(options: CopilotRequestOptions): void {
  * be consumed directly via `events(response)` for SSE or `.json()` for
  * non-streaming.
  *
+ * When account-pool failover is enabled and the upstream responds with
+ * 429, the limited account is put on cooldown and the request is retried
+ * on the next eligible account in the pool.
+ *
  * This replaces `fetchCopilotWithRetry()` as the single entry point
  * for all Copilot API calls.
  */
 export async function copilotRequest(
   options: CopilotRequestOptions,
 ): Promise<Response> {
-  const runtime = resolveRequestRuntime()
+  let runtime = resolveRequestRuntime()
   if (!runtime) {
     throw new Error("No runtime account context available for Copilot request")
   }
 
-  const token = await copilotTokenManager.getToken(runtime)
-  const headers = buildCopilotRequestHeaders(options, token)
-  const copilotFetch = createCopilotFetch(runtime)
-  const url = `${copilotBaseUrl(runtime)}${options.path}`
   const method = options.method ?? "POST"
+  const attemptedAccountIds = new Set<string>()
 
-  const response = await copilotFetch(url, {
-    method,
-    headers,
-    ...(options.body !== undefined && {
-      body: JSON.stringify(options.body),
-    }),
-  })
+  for (;;) {
+    const token = await copilotTokenManager.getToken(runtime)
+    const headers = buildCopilotRequestHeaders(options, token)
+    const copilotFetch = createCopilotFetch(runtime)
+    // Base URL depends on the account type, so it must be recomputed
+    // for every failover attempt.
+    const url = `${copilotBaseUrl(runtime)}${options.path}`
 
-  if (!response.ok) {
-    await throwRequestError(options, response)
+    const response = await copilotFetch(url, {
+      method,
+      headers,
+      ...(options.body !== undefined && {
+        body: JSON.stringify(options.body),
+      }),
+    })
+
+    const canFailover =
+      response.status === 429
+      && isAccountPoolFailoverEnabled()
+      && !attemptedAccountIds.has(runtime.accountId)
+
+    if (canFailover) {
+      attemptedAccountIds.add(runtime.accountId)
+      markAccountCooldown(runtime.accountId, {
+        ttlMs: resolveCooldownTtlMs(response),
+      })
+
+      const failoverRuntime = await prepareFailoverRuntime(attemptedAccountIds)
+      if (failoverRuntime) {
+        // Release the connection; the 429 body is not needed.
+        await response.body?.cancel().catch(() => undefined)
+        consola.warn(
+          `Upstream rate limited (429) account ${runtime.login}; `
+            + `failing over to ${failoverRuntime.login}`,
+        )
+        runtime = failoverRuntime
+        continue
+      }
+      // No alternative account: keep the response body intact so the
+      // original 429 can be surfaced to the client.
+    }
+
+    if (!response.ok) {
+      await throwRequestError(options, response)
+    }
+
+    if (method === "POST" && !options.skipUsageLog) {
+      persistUsageLogForPostRequest(options, response, runtime)
+    } else if (method === "POST" && options.skipUsageLog) {
+      logSkippedUsageLog(options)
+    }
+
+    return response
   }
-
-  if (method === "POST" && !options.skipUsageLog) {
-    persistUsageLogForPostRequest(options, response)
-  } else if (method === "POST" && options.skipUsageLog) {
-    logSkippedUsageLog(options)
-  }
-
-  return response
 }
